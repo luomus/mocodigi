@@ -1,0 +1,142 @@
+{
+  "title": "LichenExterniSpecimen",
+  "description": "Structured data extracted from a lichen herbarium specimen label.",
+  "type": "object",
+  "properties": {
+    "collectionName": {
+      "anyOf": [{"type": "string"}, {"type": "null"}],
+      "default": null,
+      "description": "Full name of the source collection, herbarium, and/or museum."
+    },
+    "specimenIdentifier": {
+      "anyOf": [{"type": "string"}, {"type": "null"}],
+      "default": null,
+      "description": "Museum accession, catalog number, or other identifier assigned to the specimen."
+    },
+    "collectorFieldNumber": {
+      "anyOf": [{"type": "string"}, {"type": "null"}],
+      "default": null,
+      "description": "Identifier given by the collector in the field, usually a number."
+    },
+    "identifications": {
+      "type": "array",
+      "default": [],
+      "description": "All available taxonomic determinations found on the specimen. Add one object per determination in label order, including confirmed and revised determinations. Return an empty list if no identification information is present.",
+      "items": {
+        "type": "object",
+        "properties": {
+          "scientificName": {
+            "anyOf": [{"type": "string"}, {"type": "null"}],
+            "default": null,
+            "description": "Scientific name without authorship for this determination."
+          },
+          "scientificNameAuthorship": {
+            "anyOf": [{"type": "string"}, {"type": "null"}],
+            "default": null,
+            "description": "Author citation for the scientificName in this determination, and year if available."
+          },
+          "identifiedBy": {
+            "anyOf": [{"type": "string"}, {"type": "null"}],
+            "default": null,
+            "description": "Name(s) of the person(s) who made this determination, often indicated by 'det.', 'determ.', or 'conf.'. Separate multiple names with a semicolon."
+          },
+          "dateIdentified": {
+            "anyOf": [{"type": "string"}, {"type": "null"}],
+            "default": null,
+            "description": "Year or full date for this determination."
+          }
+        }
+      }
+    },
+    "family": {
+      "anyOf": [{"type": "string"}, {"type": "null"}],
+      "default": null,
+      "description": "Scientific family name if explicitly stated on the label, typically ending in 'aceae' or 'ae'."
+    },
+    "eventDate": {
+      "anyOf": [{"type": "string"}, {"type": "null"}],
+      "default": null,
+      "description": "Collection date."
+    },
+    "eventDateInterpretation": {
+      "anyOf": [{"type": "string"}, {"type": "null"}],
+      "default": null,
+      "description": "Interpretation of the collection date, in one of the following formats: 'YYYY-MM-DD', 'YYYY-MM', or'YYYY'. None if this cannot be determined."
+    },
+    "localityDescription": {
+      "anyOf": [{"type": "string"}, {"type": "null"}],
+      "default": null,
+      "description": "Full locality description, preserving original wording and language. May include country, region, site name, and/or directions."
+    },
+    "country": {
+      "anyOf": [{"type": "string"}, {"type": "null"}],
+      "default": null,
+      "description": "Country name, which may be a historical or non-English."
+    },
+    "countryInterpretation": {
+      "anyOf": [{"type": "string"}, {"type": "null"}],
+      "default": null,
+      "description": "Current, interpreted non-verbatim country name in English."
+    },
+    "stateProvince": {
+      "anyOf": [{"type": "string"}, {"type": "null"}],
+      "default": null,
+      "description": "State, province, department, or equivalent first-level administrative unit."
+    },
+    "municipality": {
+      "anyOf": [{"type": "string"}, {"type": "null"}],
+      "default": null,
+      "description": "Municipality, county, district, or equivalent second-level administrative unit."
+    },
+    "coordinates": {
+      "anyOf": [{"type": "string"}, {"type": "null"}],
+      "default": null,
+      "description": "Verbatim coordinate string including punctuation - may be in a modern or historical format."
+    },
+    "coordinateSystemInterpretation": {
+      "anyOf": [{"type": "string"}, {"type": "null"}],
+      "default": null,
+      "description": "Interpretation of the coordinate system used, e.g. 'UTM', 'WGS84', or such. None if this cannot be determined."
+    },
+    "latitude": {
+      "anyOf": [{"type": "string"}, {"type": "null"}],
+      "default": null,
+      "description": "Latitude verbatim."
+    },
+    "longitude": {
+      "anyOf": [{"type": "string"}, {"type": "null"}],
+      "default": null,
+      "description": "Longitude verbatim."
+    },
+    "elevation": {
+      "anyOf": [{"type": "string"}, {"type": "null"}],
+      "default": null,
+      "description": "Elevation or altitude including units if available."
+    },
+    "habitat": {
+      "anyOf": [{"type": "string"}, {"type": "null"}],
+      "default": null,
+      "description": "Habitat description, vegetation community, substrate, microhabitat, or such."
+    },
+    "substrate": {
+      "anyOf": [{"type": "string"}, {"type": "null"}],
+      "default": null,
+      "description": "Substrate description, often denoted by 'on <something>'. Could be a taxon name or other descriptive term."
+    },
+    "recordedBy": {
+      "anyOf": [{"type": "string"}, {"type": "null"}],
+      "default": null,
+      "description": "Name(s) of the collector(s), often indicated by 'leg.', 'Coll.', or similar. Separate multiple names with a semicolon."
+    },
+    "occurrenceRemarks": {
+      "anyOf": [{"type": "string"}, {"type": "null"}],
+      "default": null,
+      "description": "Descriptive notes about the specimen, occurrence, or collecting event."
+    },
+    "chemicalNotes": {
+      "anyOf": [{"type": "string"}, {"type": "null"}],
+      "default": null,
+      "description": "Chemical analysis notes, such as thallus reactions, TLC/chemistry labels, etc."
+    }
+  }
+}

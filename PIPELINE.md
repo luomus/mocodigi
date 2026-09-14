@@ -81,9 +81,9 @@ Every step copies `pipeline_settings.json` into its run folder on first write, a
 - **Record fields:** `specimen_folder`, `document_id_long`, `qname`, `jpg_count_in_folder`, `image_filename`, `image_index`, `image_stem`, `local_image_path`, `gcs_uri`; `selected_image` is a backwards-compatible alias for `image_filename`
 - **Record status model:** `uploaded`, `skipped`, `failed`
 
-### Step 2: Create Vertex Gemini batch job - `transcript_batch.py`
+### Step 2: Create Vertex Gemini batch job for transcriptions - `transcript_batch.py`
 
-- Reads step-1 records, keeps only uploaded entries with valid `gs://` URIs, builds image-to-text transcription batch request JSONL (one request per image), uploads it, and creates a Vertex batch job.
+- Reads step-1 records, keeps only uploaded entries with valid `gs://` URIs, builds image-to-text transcription batch request JSONL (one request per image), uploads it, and creates a Vertex batch job. Note: if a specimen has multiple images, each is processed separately.
 - **Settings:** `app/pipeline/settings/transcribe_batch_settings.json` (+ `pipeline_settings.json`)
 - **Input contract:** step-1 records from the resolved `source_run_id` folder (default `upload_images.records.jsonl`)
 - **Selection rule:** only records where `status == "uploaded"` and `gcs_uri` is valid

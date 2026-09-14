@@ -25,7 +25,7 @@ from utils.pipeline_config import archive_pipeline_settings, load_step_settings
 from utils.runtime import RUN_STATUS_FINISHED, log, now_iso
 
 # Fraction of rows to include after loading (0 < value <= 1).
-SAMPLE_FRACTION = 0.10
+SAMPLE_FRACTION = 1
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = SCRIPT_DIR.parent.parent

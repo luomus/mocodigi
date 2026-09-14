@@ -154,16 +154,18 @@ def preprocess_transcript(text: str) -> tuple[str, dict[str, object]]:
 
 
     # Extract http-uri identifier label data
-    # Allow for spaces or dots in the identifier, convert to dots for the http-uri
+    # Allow for spaces or dots in the identifier, convert to dots for the http-uri.
+    # Digitization date is optional (present on some labels, absent on others).
     luomus_pattern = re.compile(
-        r"(http://id\.luomus\.fi/)\s*([A-Za-z]{1,4}[.\s][0-9]+)\s*([0-9]{4}-[0-9]{2}-[0-9]{2})\s*",
+        r"(http://id\.luomus\.fi/)\s*([A-Za-z]{1,4}[.\s][A-Za-z]{0,4}[0-9]+)(?:\s*([0-9]{4}-[0-9]{2}-[0-9]{2}))?\s*",
         flags=re.IGNORECASE,
     )
     luomus_match = luomus_pattern.search(text)
     if luomus_match:
         base_uri, specimen_id, specimen_date = luomus_match.groups()
         details["http_uri"] = f"{base_uri}{specimen_id.replace(' ', '.')}"
-        details["digitization_date"] = specimen_date
+        if specimen_date:
+            details["digitization_date"] = specimen_date
         details["missing_http_uri"] = False
         text = luomus_pattern.sub("", text, count=1).strip()
     else:
@@ -383,7 +385,7 @@ def main() -> None:
                         "source_prediction_file": to_project_relative(prediction_file),
                         "source_row_index": row_index,
                         "data": {
-                            "preprocessed_transcript": preprocessed_transcript,
+                            "preprocessed_transcript": preprocessed_transcript
                         },
                     }
                     preprocessed_file_handle.write(json.dumps(output_row, ensure_ascii=False))

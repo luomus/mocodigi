@@ -121,12 +121,15 @@ Remove files from bucket:
 
 Batch jobs can be canceled at https://console.cloud.google.com/vertex-ai/batch-predictions
 
+## Ideas
+
+- Structured output report and Excel could also contain the raw transcript, so that evaluators can see which errors were already there. But that would require combining data from multiple different runs, if the run has been forked after transcription and before structured output creation.
+
 ### Lichen herbarium specimens:
 
 New fields:
 
 - Exsiccatum
-- Habitat and substrate separately
 - Microscopic characters
 - Macroscopic characters
 
