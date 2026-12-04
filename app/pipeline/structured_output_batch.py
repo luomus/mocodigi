@@ -35,6 +35,7 @@ from utils.lmstudio import (
     LLM_PROVIDER_LMSTUDIO,
     chat as lmstudio_chat,
     normalize_llm_provider,
+    normalize_lmstudio_reasoning,
     strip_json_fence,
 )
 from utils.pipeline_config import archive_pipeline_settings, load_step_settings
@@ -358,6 +359,9 @@ def validate_settings(settings: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("Missing lmstudio_base_url in pipeline_settings.json.")
         settings["lmstudio_model"] = lmstudio_model
         settings["lmstudio_base_url"] = base_url
+        settings["lmstudio_reasoning"] = normalize_lmstudio_reasoning(
+            settings.get("lmstudio_reasoning")
+        )
     return settings
 
 
@@ -412,6 +416,7 @@ def run_lmstudio_structured_output(
     model_name = str(settings["lmstudio_model"]).strip()
     base_url = str(settings["lmstudio_base_url"]).strip()
     temperature = float(settings["temperature"])
+    reasoning = str(settings["lmstudio_reasoning"])
     system_message = str(settings["system_message"]).strip()
     user_prompt = str(settings["user_prompt"])
     schema_file = resolve_path_from_root(PROJECT_ROOT, str(settings["schema_file"]).strip())
@@ -467,6 +472,7 @@ def run_lmstudio_structured_output(
     log(f"Source records file: {source_records_file}")
     log(f"LM Studio URL: {base_url}")
     log(f"Model: {model_name}")
+    log(f"Reasoning: {reasoning}")
     log(f"Schema file: {schema_file}")
     log(f"Predictions file: {predictions_file}")
     log(f"Limit: {args.limit}")
@@ -557,6 +563,7 @@ def run_lmstudio_structured_output(
             "llm_provider": LLM_PROVIDER_LMSTUDIO,
             "lmstudio_base_url": base_url,
             "model": model_name,
+            "lmstudio_reasoning": reasoning,
             "temperature": temperature,
             "schema_file": str(schema_file),
         },
@@ -635,6 +642,7 @@ def run_lmstudio_structured_output(
                     system_prompt=system_prompt,
                     user_input=f"{user_prompt}{aggregated_transcript}",
                     temperature=temperature,
+                    reasoning=reasoning,
                 )
                 text = strip_json_fence(text)
             except Exception as exc:

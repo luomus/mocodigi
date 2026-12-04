@@ -37,6 +37,7 @@ from utils.lmstudio import (
     image_data_url,
     image_input,
     normalize_llm_provider,
+    normalize_lmstudio_reasoning,
 )
 from utils.pipeline_config import archive_pipeline_settings, load_step_settings
 from utils.runtime import (
@@ -315,6 +316,9 @@ def validate_settings(settings: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("Missing lmstudio_base_url in pipeline_settings.json.")
         settings["lmstudio_model"] = lmstudio_model
         settings["lmstudio_base_url"] = base_url
+        settings["lmstudio_reasoning"] = normalize_lmstudio_reasoning(
+            settings.get("lmstudio_reasoning")
+        )
 
     max_output_tokens_raw = settings.get("max_output_tokens")
     if max_output_tokens_raw in ("", None):
@@ -382,6 +386,7 @@ def run_lmstudio_transcription(
     model_name = str(settings["lmstudio_model"]).strip()
     base_url = str(settings["lmstudio_base_url"]).strip()
     temperature = float(settings["temperature"])
+    reasoning = str(settings["lmstudio_reasoning"])
     max_output_tokens = settings.get("max_output_tokens")
     system_message = str(settings["system_message"]).strip()
     user_prompt = str(settings["user_prompt"]).strip()
@@ -412,6 +417,7 @@ def run_lmstudio_transcription(
     log(f"Source records file: {source_records_file}")
     log(f"LM Studio URL: {base_url}")
     log(f"Model: {model_name}")
+    log(f"Reasoning: {reasoning}")
     log(f"Predictions file: {predictions_file}")
     log(f"Limit: {args.limit}")
     log("Each image is sent as a data URL. The LM Studio model must accept images.")
@@ -509,6 +515,7 @@ def run_lmstudio_transcription(
             "llm_provider": LLM_PROVIDER_LMSTUDIO,
             "lmstudio_base_url": base_url,
             "model": model_name,
+            "lmstudio_reasoning": reasoning,
             "temperature": temperature,
             "max_output_tokens": max_output_tokens,
         },
@@ -588,6 +595,7 @@ def run_lmstudio_transcription(
                     system_prompt=system_message,
                     user_input=image_input(user_prompt, image_data_url(image_path)),
                     temperature=temperature,
+                    reasoning=reasoning,
                     max_output_tokens=max_output_tokens,
                 )
             except Exception as exc:

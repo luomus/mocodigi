@@ -22,7 +22,7 @@ The pipeline uses two kinds of settings files:
 `settings.llm_provider` in `pipeline_settings.json` selects the backend for transcription (step 2) and structured output (step 6):
 
 - `gemini` (default): Vertex batch jobs. The step `model` must be one of `gemini-3.1-pro-preview`, `gemini-3-flash-preview`, `gemini-2.5-pro`. Run the batch step, then its monitor.
-- `lmstudio`: one synchronous `POST /api/v1/chat` per image or specimen. The step `lmstudio_model` is the LM Studio model id (for example `qwen/qwen3.8-27b`). `lmstudio_base_url` defaults to `http://host.docker.internal:1234` because the pipeline runs in Docker; `localhost` would be the container. LM Studio must be serving on the host. Transcription sends each image as a base64 data URL, so the loaded model must accept images. The batch step writes `predictions.jsonl` itself. The monitor step only records that those files are already on disk, and the report and preprocess steps are unchanged.
+- `lmstudio`: one synchronous `POST /api/v1/chat` per image or specimen. The step `lmstudio_model` is the LM Studio model id (for example `qwen/qwen3.8-27b`). `lmstudio_reasoning` sets the Qwen thinking level: `low`, `medium`, or `xhigh` (default `medium`). `lmstudio_base_url` defaults to `http://host.docker.internal:1234` because the pipeline runs in Docker; `localhost` would be the container. LM Studio must be serving on the host. Transcription sends each image as a base64 data URL, so the loaded model must accept images. The batch step writes `predictions.jsonl` itself. The monitor step only records that those files are already on disk, and the report and preprocess steps are unchanged.
 
 Use a new `target_run_id` when switching provider. A finished run is not repeated.
 
