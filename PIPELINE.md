@@ -14,8 +14,17 @@ This specimen digitization pipeline has multiple steps/scripts in `app/pipeline`
 
 The pipeline uses two kinds of settings files:
 
-- **`pipeline_settings.json` (one file, run-level):** `run_id`, optional `source_run_ids`, and shared GCS fields (`gcs_bucket`, `gcs_location`, `gcs_prefix`). This is the only file you touch to start a new run.
-- **`<step>_settings.json` (one per step):** step-specific params only (prompts, model, temperature, schema file, search URL, input dir, etc.). These rarely change between runs.
+- **`pipeline_settings.json` (one file, run-level):** `run_id`, optional `source_run_ids`, shared GCS fields (`gcs_bucket`, `gcs_location`, `gcs_prefix`), and the model provider (`llm_provider`, `lmstudio_base_url`). This is the only file you touch to start a new run or to switch between Gemini and LM Studio.
+- **`<step>_settings.json` (one per step):** step-specific params only (prompts, model, `lmstudio_model`, temperature, schema file, search URL, input dir, etc.). These rarely change between runs.
+
+### Model provider
+
+`settings.llm_provider` in `pipeline_settings.json` selects the backend for transcription (step 2) and structured output (step 6):
+
+- `gemini` (default): Vertex batch jobs. The step `model` must be one of `gemini-3.1-pro-preview`, `gemini-3-flash-preview`, `gemini-2.5-pro`. Run the batch step, then its monitor.
+- `lmstudio`: one synchronous `POST /api/v1/chat` per image or specimen. The step `lmstudio_model` is the LM Studio model id (for example `qwen/qwen3.8-27b`). `lmstudio_base_url` defaults to `http://host.docker.internal:1234` because the pipeline runs in Docker; `localhost` would be the container. LM Studio must be serving on the host. Transcription sends each image as a base64 data URL, so the loaded model must accept images. The batch step writes `predictions.jsonl` itself. The monitor step only records that those files are already on disk, and the report and preprocess steps are unchanged.
+
+Use a new `target_run_id` when switching provider. A finished run is not repeated.
 
 Each step merges the two files at load time. Scripts never read `run_id` or GCS fields from step files.
 
@@ -83,7 +92,7 @@ Every step copies `pipeline_settings.json` into its run folder on first write, a
 
 ### Step 2: Create Vertex Gemini batch job for transcriptions - `transcript_batch.py`
 
-- Reads step-1 records, keeps only uploaded entries with valid `gs://` URIs, builds image-to-text transcription batch request JSONL (one request per image), uploads it, and creates a Vertex batch job. Note: if a specimen has multiple images, each is processed separately.
+- Reads step-1 records, keeps only uploaded entries with valid `gs://` URIs, and transcribes one image at a time. With `llm_provider: gemini`, builds a batch request JSONL, uploads it, and creates a Vertex batch job. With `llm_provider: lmstudio`, calls LM Studio for each local image and writes `transcript_batch_responses/predictions.jsonl`. Note: if a specimen has multiple images, each is processed separately.
 - **Settings:** `app/pipeline/settings/transcribe_batch_settings.json` (+ `pipeline_settings.json`)
 - **Input contract:** step-1 records from the resolved `source_run_id` folder (default `upload_images.records.jsonl`)
 - **Selection rule:** only records where `status == "uploaded"` and `gcs_uri` is valid
@@ -100,7 +109,8 @@ Every step copies `pipeline_settings.json` into its run folder on first write, a
 
 ### Step 3: Monitor Vertex Gemini batch job and download responses - `transcript_batch_monitor.py`
 
-- Reads batch metadata from step-2 summary, polls until a terminal state, and downloads raw batch transcriptions when the job succeeds.
+- Gemini: reads batch metadata from step-2 summary, polls until a terminal state, and downloads raw batch transcriptions when the job succeeds.
+- LM Studio: step 2 already wrote `predictions.jsonl`. This step only checks that file and writes `transcript_batch_monitor.json` with `data.responses_folder`, so the report and preprocess steps stay the same.
 - **Settings:** `app/pipeline/settings/transcribe_batch_monitor_settings.json` (+ `pipeline_settings.json`)
 - **Input contract:** step-2 summary with `data.batch_job.name` and `settings.batch_output_uri_prefix`
 - **Polling behavior:** poll every `--poll-seconds` until terminal state or `--timeout-hours`
@@ -138,7 +148,7 @@ Every step copies `pipeline_settings.json` into its run folder on first write, a
 
 ### Step 6: Submit data to the Vertex Gemini batch job for structurization - `structured_output_batch.py`
 
-- Reads step-5 output (`preprocess_structure.json`) and resolves the preprocessed transcript JSONL from `data.output_jsonl`.
+- Reads step-5 output (`preprocess_structure.json`) and resolves the preprocessed transcript JSONL from `data.output_jsonl`. With `llm_provider: gemini`, submits a Vertex batch job. With `llm_provider: lmstudio`, calls LM Studio per specimen and writes `structured_output_batch_responses/predictions.jsonl`. The JSON schema is sent in the system prompt because the LM Studio chat API has no `responseSchema` field.
 - Groups all step-5 rows by specimen key (`qname` preferred, then `document_long_id`) and builds one text-to-structured-data batch request per specimen by aggregating all image-level preprocessed transcripts in deterministic order (sorted by `image_index`, then filename, then source row index).
 - Each request includes the aggregated transcript as labeled sections (`[Image N: <filename> (index=N)]`) followed by the transcript text.
 - **Settings:** `app/pipeline/settings/structured_output_settings.json` (+ `pipeline_settings.json`)
@@ -157,7 +167,8 @@ Every step copies `pipeline_settings.json` into its run folder on first write, a
 
 ### Step 7: Monitor Vertex Gemini batch job and download responses - `structured_output_batch_monitor.py`
 
-- Reads batch metadata from step-6 summary, polls until a terminal state, and downloads raw structured-output responses when the job succeeds.
+- Gemini: reads batch metadata from step-6 summary, polls until a terminal state, and downloads raw structured-output responses when the job succeeds.
+- LM Studio: step 6 already wrote `predictions.jsonl`. This step only checks that file and writes `structured_output_batch_monitor.json` with `data.responses_folder`.
 - **Settings:** `app/pipeline/settings/structured_output_batch_monitor_settings.json` (+ `pipeline_settings.json`)
 - **Input contract:** step-6 summary with `data.batch_job.name` and `settings.batch_output_uri_prefix`
 - **Polling behavior:** poll every `--poll-seconds` until terminal state or `--timeout-hours`
@@ -221,8 +232,9 @@ Every step copies `pipeline_settings.json` into its run folder on first write, a
 
 - Environment:
   - `GOOGLE_CLOUD_PROJECT`
-  - `GOOGLE_CLOUD_LOCATION` (required for steps 2, 3, 6, and 7)
+  - `GOOGLE_CLOUD_LOCATION` (required for Gemini steps 2, 3, 6, and 7)
   - ADC via `GOOGLE_APPLICATION_CREDENTIALS` (or equivalent default auth)
+  - LM Studio serving on the host when `llm_provider` is `lmstudio` (optional `LM_API_TOKEN` if the server requires a bearer token)
 - Commands:
   - `python3 app/pipeline/download_images.py [--limit N]`
   - `python3 app/pipeline/upload_images.py [--limit N]`

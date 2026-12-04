@@ -7,6 +7,8 @@ The pipeline uses two layers of settings files:
    - `source_run_id` (optional): which prior run folder to read inputs from.
      Omit or leave empty for straight-through runs; defaults to `target_run_id`.
    - Shared infra: `gcs_bucket`, `gcs_location`, `gcs_prefix`.
+   - `llm_provider`: `gemini` (Vertex batch) or `lmstudio` (local chat API).
+   - `lmstudio_base_url`: LM Studio server reachable from the container.
 2. Each step has its own `<step>_settings.json` with step-specific params
    (prompts, model, schema path, etc.).
 
@@ -29,7 +31,23 @@ PIPELINE_SETTINGS_PATH = (
     Path(__file__).resolve().parent.parent / "settings" / "pipeline_settings.json"
 )
 
-SHARED_KEYS = ("gcs_bucket", "gcs_location", "gcs_prefix")
+SHARED_KEYS = (
+    "gcs_bucket",
+    "gcs_location",
+    "gcs_prefix",
+    "llm_provider",
+    "lmstudio_base_url",
+)
+PIPELINE_ONLY_KEYS = {
+    "target_run_id",
+    "source_run_id",
+    "llm_provider",
+    "lmstudio_base_url",
+}
+SHARED_DEFAULTS = {
+    "llm_provider": "gemini",
+    "lmstudio_base_url": "http://host.docker.internal:1234",
+}
 
 
 def load_step_settings(
@@ -41,11 +59,12 @@ def load_step_settings(
     The returned dict contains:
     - `target_run_id`: output folder for this run (required, from pipeline settings)
     - `source_run_id`: input folder to read from (defaults to `target_run_id`)
-    - shared GCS fields
+    - shared GCS fields, `llm_provider`, and `lmstudio_base_url`
     - all step-specific keys from the step settings file
 
-    `target_run_id` and `source_run_id` are always sourced from pipeline_settings.json.
-    Any `target_run_id` or `source_run_id` keys in step files are silently ignored.
+    Run identity and the model provider always come from pipeline_settings.json.
+    The same keys in a step file are ignored. Missing provider settings default
+    to Gemini and `http://host.docker.internal:1234`.
     """
     if not PIPELINE_SETTINGS_PATH.exists():
         raise FileNotFoundError(
@@ -75,13 +94,15 @@ def load_step_settings(
         "source_run_id": source_run_id,
     }
     for shared_key in SHARED_KEYS:
-        if shared_key in pipeline_settings:
+        if shared_key in pipeline_settings and pipeline_settings[shared_key] not in (None, ""):
             merged[shared_key] = pipeline_settings[shared_key]
+        elif shared_key in SHARED_DEFAULTS:
+            merged[shared_key] = SHARED_DEFAULTS[shared_key]
 
-    # Step-specific keys are merged last; pipeline file is the sole source for
-    # target_run_id and source_run_id.
+    # Step-specific keys are merged last. Pipeline-only keys stay with the
+    # pipeline file so one switch selects Gemini or LM Studio for every step.
     for key, value in step_settings.items():
-        if key in ("target_run_id", "source_run_id"):
+        if key in PIPELINE_ONLY_KEYS:
             continue
         merged[key] = value
 

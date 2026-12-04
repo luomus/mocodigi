@@ -2,8 +2,9 @@
 
 Step 6:
 - Read preprocessed transcript rows from step-5 output JSONL.
-- Build Gemini batch input JSONL for structured extraction.
-- Submit a Vertex Gemini batch job for structurization.
+- Gemini: build batch input JSONL and submit a Vertex batch job.
+- LM Studio: call the local chat API per specimen and write predictions.jsonl
+  in the same shape the monitor would download, so later steps stay unchanged.
 - Persist one run-level summary JSON + per-specimen JSONL records.
 """
 
@@ -29,10 +30,18 @@ from utils.files import (
     save_json,
 )
 from utils.gcp import parse_gs_uri, resolve_adc_credentials_from_env, upload_file_to_gcs_uri
+from utils.lmstudio import (
+    LLM_PROVIDER_GEMINI,
+    LLM_PROVIDER_LMSTUDIO,
+    chat as lmstudio_chat,
+    normalize_llm_provider,
+    strip_json_fence,
+)
 from utils.pipeline_config import archive_pipeline_settings, load_step_settings
 from utils.runtime import (
     RUN_STATUS_FAILED,
     RUN_STATUS_FINISHED,
+    RUN_STATUS_PARTIAL,
     RUN_STATUS_RUNNING,
     RUN_STATUS_TERMINATED,
     RunTerminatedError,
@@ -329,13 +338,368 @@ def validate_settings(settings: dict[str, Any]) -> dict[str, Any]:
     if missing:
         raise ValueError(f"Missing required settings keys: {missing}")
 
+    provider = normalize_llm_provider(settings.get("llm_provider"))
+    settings["llm_provider"] = provider
     model_name = str(settings.get("model", "")).strip()
-    if model_name not in SUPPORTED_BATCH_MODELS:
+    if provider == LLM_PROVIDER_GEMINI and model_name not in SUPPORTED_BATCH_MODELS:
         raise ValueError(
             "Unsupported settings.model. Use one of: "
             + ", ".join(sorted(SUPPORTED_BATCH_MODELS))
         )
+    if provider == LLM_PROVIDER_LMSTUDIO:
+        lmstudio_model = str(settings.get("lmstudio_model", "")).strip()
+        if not lmstudio_model:
+            raise ValueError(
+                "Missing settings.lmstudio_model. Set it in structured_output_settings.json "
+                "when llm_provider is 'lmstudio'."
+            )
+        base_url = str(settings.get("lmstudio_base_url", "")).strip().rstrip("/")
+        if not base_url:
+            raise ValueError("Missing lmstudio_base_url in pipeline_settings.json.")
+        settings["lmstudio_model"] = lmstudio_model
+        settings["lmstudio_base_url"] = base_url
     return settings
+
+
+def response_text(payload: dict[str, Any]) -> str:
+    candidates = payload.get("response", {}).get("candidates", [])
+    if not isinstance(candidates, list) or not candidates:
+        return ""
+    first = candidates[0]
+    if not isinstance(first, dict):
+        return ""
+    parts = (first.get("content") or {}).get("parts", [])
+    if not isinstance(parts, list):
+        return ""
+    for part in parts:
+        if isinstance(part, dict) and isinstance(part.get("text"), str):
+            return part["text"]
+    return ""
+
+
+def completed_record_keys(path: Path) -> set[str]:
+    if not path.exists():
+        return set()
+    keys: set[str] = set()
+    for row in load_jsonl_rows(path):
+        key = str(row.get("record_key", "")).strip()
+        if key and response_text(row).strip():
+            keys.add(key)
+    return keys
+
+
+def gemini_shaped_response(text: str) -> dict[str, Any]:
+    return {
+        "candidates": [
+            {
+                "content": {
+                    "role": "model",
+                    "parts": [{"text": text}],
+                }
+            }
+        ]
+    }
+
+
+def run_lmstudio_structured_output(
+    args: argparse.Namespace,
+    settings: dict[str, Any],
+    started_at_now: str,
+) -> None:
+    """Extract structured fields through LM Studio and write predictions.jsonl."""
+    target_run_id = str(settings["target_run_id"]).strip()
+    source_run_id = str(settings["source_run_id"]).strip()
+    model_name = str(settings["lmstudio_model"]).strip()
+    base_url = str(settings["lmstudio_base_url"]).strip()
+    temperature = float(settings["temperature"])
+    system_message = str(settings["system_message"]).strip()
+    user_prompt = str(settings["user_prompt"])
+    schema_file = resolve_path_from_root(PROJECT_ROOT, str(settings["schema_file"]).strip())
+    if not schema_file.exists():
+        raise FileNotFoundError(f"Structured output schema file not found: {schema_file}")
+    response_json_schema = load_json(schema_file)
+    # Gemini receives the schema as responseSchema. LM Studio's chat API does not,
+    # so the schema is appended to the system prompt for this provider only.
+    system_prompt = (
+        f"{system_message}\n\nJSON schema:\n"
+        f"{json.dumps(response_json_schema, ensure_ascii=False)}\n\n"
+        "Return only the JSON object. Do not use markdown fences."
+    )
+    source_summary_file = resolve_path_from_root(
+        PROJECT_ROOT,
+        str(
+            settings.get(
+                "source_summary_file",
+                f"app/output/pipeline_runs/{source_run_id}/preprocess_structure.json",
+            )
+        ).strip(),
+    )
+    if not source_summary_file.exists():
+        raise FileNotFoundError(f"Step-5 summary file not found: {source_summary_file}")
+    source_summary = load_json(source_summary_file)
+    summary_output_jsonl = str(source_summary.get("data", {}).get("output_jsonl", "")).strip()
+    source_records_file = resolve_path_from_root(
+        PROJECT_ROOT,
+        str(
+            settings.get(
+                "source_records_file",
+                summary_output_jsonl
+                or f"app/output/pipeline_runs/{source_run_id}/preprocess_structure.jsonl",
+            )
+        ).strip(),
+    )
+
+    run_output_dir = resolve_path_from_root(
+        PROJECT_ROOT, f"app/output/pipeline_runs/{target_run_id}"
+    )
+    output_file = run_output_dir / "structured_output_batch.json"
+    records_file = output_file.with_name("structured_output_batch.records.jsonl")
+    responses_dir = run_output_dir / "structured_output_batch_responses"
+    predictions_file = responses_dir / "predictions.jsonl"
+    responses_folder = str(responses_dir.relative_to(PROJECT_ROOT))
+    archive_pipeline_settings(run_output_dir)
+
+    log("Provider: lmstudio")
+    log(f"Settings file: {SETTINGS_PATH}")
+    log(f"Target run id: {target_run_id}")
+    log(f"Source run id: {source_run_id}")
+    log(f"Source summary file: {source_summary_file}")
+    log(f"Source records file: {source_records_file}")
+    log(f"LM Studio URL: {base_url}")
+    log(f"Model: {model_name}")
+    log(f"Schema file: {schema_file}")
+    log(f"Predictions file: {predictions_file}")
+    log(f"Limit: {args.limit}")
+
+    if not source_records_file.exists():
+        raise FileNotFoundError(f"Step-5 records file not found: {source_records_file}")
+
+    existing_output: dict[str, Any] | None = None
+    if output_file.exists():
+        existing_output = load_json(output_file)
+        existing_status = existing_output.get("run_status")
+        if existing_status == RUN_STATUS_FINISHED:
+            log(
+                f"Run output already exists with status '{RUN_STATUS_FINISHED}'. "
+                f"Not starting run: {output_file}"
+            )
+            return
+        existing_provider = str(
+            (existing_output.get("settings") or {}).get("llm_provider", "")
+        ).strip().lower()
+        existing_job = (existing_output.get("data") or {}).get("batch_job") or {}
+        existing_job_name = existing_job.get("name") if isinstance(existing_job, dict) else None
+        if existing_provider == LLM_PROVIDER_GEMINI or (
+            not existing_provider and existing_job_name
+        ):
+            raise ValueError(
+                "This run folder already has a Gemini structured-output batch. "
+                "Pick a new target_run_id before switching llm_provider to 'lmstudio'."
+            )
+        log(
+            f"Found existing run output with status '{existing_status or 'unknown'}'; "
+            "resuming specimens that do not yet have structured output."
+        )
+
+    source_rows = load_records_from_jsonl(source_records_file)
+    source_grouped = group_step5_records_by_specimen(source_rows)
+    source_specimens = sorted(source_grouped.items(), key=lambda item: item[0])
+    pending_specimens = source_specimens
+    if args.limit is not None:
+        pending_specimens = source_specimens[: args.limit]
+    limit_caused_incomplete = (
+        args.limit is not None and len(source_specimens) > len(pending_specimens)
+    )
+
+    done_keys = completed_record_keys(predictions_file)
+    records_by_key: dict[str, dict[str, Any]] = {}
+    if records_file.exists():
+        for item in load_records_from_jsonl(records_file):
+            key = str(item.get("record_key", "")).strip()
+            if key:
+                records_by_key[key] = item
+    for key in sorted(done_keys):
+        current = records_by_key.get(key)
+        if current and current.get("status") == "completed":
+            continue
+        completed_record = {"record_key": key, "status": "completed", "error": None}
+        records_by_key[key] = completed_record
+        append_jsonl(records_file, completed_record)
+
+    def build_counts() -> dict[str, int]:
+        return {
+            "source_rows_total": len(source_rows),
+            "source_specimens_grouped": len(source_specimens),
+            "completed": sum(
+                1 for rec in records_by_key.values() if rec.get("status") == "completed"
+            ),
+            "skipped": sum(
+                1 for rec in records_by_key.values() if rec.get("status") == "skipped"
+            ),
+            "failed": sum(
+                1 for rec in records_by_key.values() if rec.get("status") == "failed"
+            ),
+        }
+
+    run_output: dict[str, Any] = {
+        "format_version": "0.1",
+        "type": "pipeline_output",
+        "run_status": RUN_STATUS_RUNNING,
+        "started_at": (existing_output or {}).get("started_at", started_at_now),
+        "finished_at": None,
+        "last_updated_at": now_iso(),
+        "error": None,
+        "settings": {
+            "target_run_id": target_run_id,
+            "source_run_id": source_run_id,
+            "source_summary_file": str(source_summary_file),
+            "source_records_file": str(source_records_file),
+            "llm_provider": LLM_PROVIDER_LMSTUDIO,
+            "lmstudio_base_url": base_url,
+            "model": model_name,
+            "temperature": temperature,
+            "schema_file": str(schema_file),
+        },
+        "data": {
+            "counts": build_counts(),
+            "records_logged": len(records_by_key),
+            "batch_job": None,
+            "responses_folder": responses_folder,
+        },
+    }
+
+    def persist_run(status: str, *, error: str | None = None, finished: bool = False) -> None:
+        run_output["run_status"] = status
+        run_output["error"] = error
+        run_output["last_updated_at"] = now_iso()
+        run_output["finished_at"] = now_iso() if finished else None
+        run_output["data"]["counts"] = build_counts()
+        run_output["data"]["records_logged"] = len(records_by_key)
+        save_json(output_file, run_output)
+
+    persist_run(RUN_STATUS_RUNNING)
+    install_termination_handlers()
+
+    try:
+        for specimen_key, specimen_rows in pending_specimens:
+            if specimen_key in done_keys:
+                log(f"Skipping already structured specimen: {specimen_key}")
+                continue
+
+            representative = sorted(specimen_rows, key=row_sort_key)[0]
+            qname = str(representative.get("qname", "")).strip()
+            document_long_id = str(representative.get("document_long_id", "")).strip()
+            record = {
+                "record_key": specimen_key,
+                "qname": qname or None,
+                "document_long_id": document_long_id or None,
+                "source_prediction_file": str(
+                    representative.get("source_prediction_file", "")
+                ).strip()
+                or None,
+                "source_row_index": representative.get("source_row_index"),
+                "image_count": len(specimen_rows),
+                "source_images": [],
+                "status": "skipped",
+                "error": None,
+                "notes": [],
+            }
+            aggregated_transcript, source_images, image_count = build_aggregated_transcript(
+                specimen_rows
+            )
+            record["source_images"] = source_images
+            record["image_count"] = image_count
+            if not aggregated_transcript:
+                record["error"] = (
+                    "No non-empty data.preprocessed_transcript values found in grouped step-5 rows."
+                )
+                records_by_key[specimen_key] = record
+                append_jsonl(records_file, record)
+                persist_run(RUN_STATUS_RUNNING)
+                continue
+            if len(aggregated_transcript) > MAX_LLM_INPUT_CHARS:
+                original_length = len(aggregated_transcript)
+                aggregated_transcript = aggregated_transcript[:MAX_LLM_INPUT_CHARS]
+                warning = (
+                    f"Warning: truncated aggregated transcript for record '{specimen_key}' "
+                    f"from {original_length} to {MAX_LLM_INPUT_CHARS} characters."
+                )
+                log(warning)
+                record["notes"].append(warning)
+
+            log(f"Structuring {qname or specimen_key}")
+            try:
+                text = lmstudio_chat(
+                    base_url=base_url,
+                    model=model_name,
+                    system_prompt=system_prompt,
+                    user_input=f"{user_prompt}{aggregated_transcript}",
+                    temperature=temperature,
+                )
+                text = strip_json_fence(text)
+            except Exception as exc:
+                record["status"] = "failed"
+                record["error"] = f"{type(exc).__name__}: {exc}"
+                records_by_key[specimen_key] = record
+                append_jsonl(records_file, record)
+                log(f"LM Studio structured output failed for {specimen_key}: {record['error']}")
+                persist_run(RUN_STATUS_RUNNING)
+                continue
+
+            prediction = build_batch_request_row(
+                aggregated_transcript=aggregated_transcript,
+                document_long_id=document_long_id,
+                qname=qname,
+                image_count=image_count,
+                source_images=source_images,
+                model_name=model_name,
+                system_message=system_message,
+                user_prompt=user_prompt,
+                temperature=temperature,
+                response_json_schema=response_json_schema,
+            )
+            prediction["record_key"] = specimen_key
+            prediction["processed_time"] = now_iso()
+            prediction["response"] = gemini_shaped_response(text)
+            append_jsonl(predictions_file, prediction)
+            done_keys.add(specimen_key)
+
+            record["status"] = "completed"
+            records_by_key[specimen_key] = record
+            append_jsonl(records_file, record)
+            persist_run(RUN_STATUS_RUNNING)
+
+        counts = build_counts()
+        if counts["completed"] == 0 and counts["failed"] == 0:
+            raise ValueError("No eligible preprocessed records found to structure.")
+
+        if counts["failed"] and counts["completed"]:
+            final_status = RUN_STATUS_PARTIAL
+        elif counts["failed"]:
+            final_status = RUN_STATUS_FAILED
+        elif limit_caused_incomplete:
+            final_status = RUN_STATUS_PARTIAL
+        else:
+            final_status = RUN_STATUS_FINISHED
+
+        error = None
+        if counts["failed"]:
+            error = f"{counts['failed']} specimen(s) failed LM Studio structured output."
+        persist_run(final_status, error=error, finished=True)
+        log(f"Wrote run output: {output_file}")
+        log(f"Run status: {final_status}")
+        if final_status == RUN_STATUS_FAILED:
+            raise RuntimeError(error or "LM Studio structured output failed.")
+
+    except RunTerminatedError as exc:
+        log(str(exc))
+        persist_run(RUN_STATUS_TERMINATED, error=str(exc), finished=True)
+        raise SystemExit(1) from exc
+    except Exception as exc:
+        error_message = f"{type(exc).__name__}: {exc}"
+        log(f"Run failed: {error_message}")
+        persist_run(RUN_STATUS_FAILED, error=error_message, finished=True)
+        raise
 
 
 def parse_args() -> argparse.Namespace:
@@ -361,6 +725,10 @@ def main() -> None:
 
     merged_settings, _ = load_step_settings("structured_output_batch", SETTINGS_PATH)
     settings = validate_settings(merged_settings)
+    if settings["llm_provider"] == LLM_PROVIDER_LMSTUDIO:
+        run_lmstudio_structured_output(args, settings, started_at_now)
+        return
+
     target_run_id = str(settings["target_run_id"]).strip()
     source_run_id = str(settings["source_run_id"]).strip()
     gcs_bucket = str(settings["gcs_bucket"]).strip()
@@ -455,9 +823,16 @@ def main() -> None:
             f"Found existing run output with status '{existing_status or 'unknown'}'; "
             "attempting to resume."
         )
-        existing_job_name = (
-            (existing_output.get("data") or {}).get("batch_job") or {}
-        ).get("name") if isinstance(existing_output, dict) else None
+        existing_job = (existing_output.get("data") or {}).get("batch_job") or {}
+        existing_job_name = existing_job.get("name") if isinstance(existing_job, dict) else None
+        existing_provider = str(
+            (existing_output.get("settings") or {}).get("llm_provider", "")
+        ).strip().lower()
+        if existing_provider == LLM_PROVIDER_LMSTUDIO:
+            raise ValueError(
+                "This run folder already has an LM Studio structured-output run. "
+                "Pick a new target_run_id before switching llm_provider to 'gemini'."
+            )
         if existing_job_name:
             log(f"Batch job already submitted in existing run: {existing_job_name}")
             return
@@ -517,6 +892,7 @@ def main() -> None:
             "google_cloud_project": project_id,
             "vertex_location": vertex_location,
             "gcs_location": gcs_location,
+            "llm_provider": LLM_PROVIDER_GEMINI,
             "model": model_name,
             "temperature": temperature,
             "batch_input_uri": batch_input_uri,

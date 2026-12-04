@@ -26,6 +26,7 @@ from utils.files import (
     save_json,
 )
 from utils.gcp import parse_gs_uri, resolve_adc_credentials_from_env
+from utils.lmstudio import LLM_PROVIDER_LMSTUDIO, normalize_llm_provider
 from utils.pipeline_config import archive_pipeline_settings, load_step_settings
 from utils.runtime import (
     RUN_STATUS_FAILED,
@@ -76,6 +77,88 @@ def validate_settings(settings: dict[str, Any]) -> dict[str, Any]:
     if missing:
         raise ValueError(f"Missing required settings keys: {missing}")
     return settings
+
+
+def publish_lmstudio_responses(
+    *,
+    started_at_now: str,
+    output_file: Path,
+    records_file: Path,
+    download_root_relative: str,
+    source_summary_file: Path,
+    step_summary: dict[str, Any],
+    target_run_id: str,
+    source_run_id: str,
+) -> None:
+    """Record that LM Studio already wrote predictions.jsonl. No Vertex poll."""
+    if output_file.exists():
+        existing_output = load_json(output_file)
+        if existing_output.get("run_status") == RUN_STATUS_FINISHED:
+            log(
+                f"Run output already exists with status '{RUN_STATUS_FINISHED}'. "
+                f"Not starting run: {output_file}"
+            )
+            return
+
+    step_status = str(step_summary.get("run_status", "")).strip()
+    if step_status not in {RUN_STATUS_FINISHED, RUN_STATUS_PARTIAL}:
+        raise ValueError(
+            "LM Studio transcription is not ready to report. Expected "
+            f"run_status '{RUN_STATUS_FINISHED}' or '{RUN_STATUS_PARTIAL}' in "
+            f"{source_summary_file}, got '{step_status or 'missing'}'."
+        )
+
+    responses_folder = str(
+        (step_summary.get("data") or {}).get("responses_folder") or download_root_relative
+    ).strip()
+    responses_root = resolve_path_from_root(PROJECT_ROOT, responses_folder)
+    prediction_files = sorted(responses_root.rglob("predictions.jsonl")) if responses_root.is_dir() else []
+    if not prediction_files:
+        raise FileNotFoundError(f"No predictions.jsonl files found under {responses_root}")
+
+    event = {
+        "event": "download",
+        "status": "skipped_existing",
+        "local_path": str(responses_root),
+        "polled_at": now_iso(),
+    }
+    append_jsonl(records_file, event)
+    save_json(
+        output_file,
+        {
+            "format_version": "0.1",
+            "type": "pipeline_output",
+            "run_status": RUN_STATUS_FINISHED,
+            "started_at": started_at_now,
+            "finished_at": now_iso(),
+            "last_updated_at": now_iso(),
+            "error": None,
+            "settings": {
+                "target_run_id": target_run_id,
+                "source_run_id": source_run_id,
+                "source_summary_file": str(source_summary_file),
+                "llm_provider": LLM_PROVIDER_LMSTUDIO,
+                "batch_job_name": None,
+                "batch_output_uri_prefix": None,
+            },
+            "data": {
+                "counts": {
+                    "poll_events": 0,
+                    "download_events": 1,
+                    "downloaded_files": 0,
+                    "skipped_existing_files": 1,
+                    "download_failures": 0,
+                },
+                "records_logged": 1,
+                "responses_folder": responses_folder,
+                "job_state": None,
+                "job_payload": None,
+            },
+        },
+    )
+    log(f"LM Studio responses already local: {responses_root}")
+    log(f"Run status: {RUN_STATUS_FINISHED}")
+    log(f"Wrote run output: {output_file}")
 
 
 def parse_args() -> argparse.Namespace:
@@ -130,6 +213,25 @@ def main() -> None:
     download_root_relative = str(download_root.relative_to(PROJECT_ROOT))
     archive_pipeline_settings(run_output_dir)
 
+    if not source_summary_file.exists():
+        raise FileNotFoundError(f"Step-2 summary file not found: {source_summary_file}")
+    step2_summary = load_json(source_summary_file)
+    if (
+        normalize_llm_provider((step2_summary.get("settings") or {}).get("llm_provider"))
+        == LLM_PROVIDER_LMSTUDIO
+    ):
+        publish_lmstudio_responses(
+            started_at_now=started_at_now,
+            output_file=output_file,
+            records_file=records_file,
+            download_root_relative=download_root_relative,
+            source_summary_file=source_summary_file,
+            step_summary=step2_summary,
+            target_run_id=target_run_id,
+            source_run_id=source_run_id,
+        )
+        return
+
     project_id = os.getenv("GOOGLE_CLOUD_PROJECT", "").strip()
     if not project_id:
         raise ValueError("Missing Google Cloud project. Set GOOGLE_CLOUD_PROJECT in environment.")
@@ -153,9 +255,6 @@ def main() -> None:
     log(f"Poll interval seconds: {args.poll_seconds}")
     log(f"Timeout seconds: {timeout_seconds}")
 
-    if not source_summary_file.exists():
-        raise FileNotFoundError(f"Step-2 summary file not found: {source_summary_file}")
-    step2_summary = load_json(source_summary_file)
     batch_job = step2_summary.get("data", {}).get("batch_job", {})
     if not isinstance(batch_job, dict):
         raise ValueError("Invalid step-2 batch_job payload in source summary.")

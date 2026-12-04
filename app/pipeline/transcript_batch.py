@@ -2,8 +2,9 @@
 
 Step 2:
 - Read uploaded specimen image records from step-1 records JSONL.
-- Build Gemini batch input JSONL and upload it to GCS.
-- Submit a Vertex Gemini batch job for transcription.
+- Gemini: build batch input JSONL, upload it to GCS, submit a Vertex batch job.
+- LM Studio: call the local chat API per image and write predictions.jsonl
+  in the same shape the monitor would download, so later steps stay unchanged.
 - Persist one run-level summary JSON + per-image JSONL records.
 """
 
@@ -29,6 +30,14 @@ from utils.files import (
     save_json,
 )
 from utils.gcp import parse_gs_uri, resolve_adc_credentials_from_env, upload_file_to_gcs_uri
+from utils.lmstudio import (
+    LLM_PROVIDER_GEMINI,
+    LLM_PROVIDER_LMSTUDIO,
+    chat as lmstudio_chat,
+    image_data_url,
+    image_input,
+    normalize_llm_provider,
+)
 from utils.pipeline_config import archive_pipeline_settings, load_step_settings
 from utils.runtime import (
     RUN_STATUS_FAILED,
@@ -286,12 +295,26 @@ def validate_settings(settings: dict[str, Any]) -> dict[str, Any]:
     if missing:
         raise ValueError(f"Missing required settings keys: {missing}")
 
+    provider = normalize_llm_provider(settings.get("llm_provider"))
+    settings["llm_provider"] = provider
     model_name = str(settings.get("model", "")).strip()
-    if model_name not in SUPPORTED_BATCH_MODELS:
+    if provider == LLM_PROVIDER_GEMINI and model_name not in SUPPORTED_BATCH_MODELS:
         raise ValueError(
             "Unsupported settings.model. Use one of: "
             + ", ".join(sorted(SUPPORTED_BATCH_MODELS))
         )
+    if provider == LLM_PROVIDER_LMSTUDIO:
+        lmstudio_model = str(settings.get("lmstudio_model", "")).strip()
+        if not lmstudio_model:
+            raise ValueError(
+                "Missing settings.lmstudio_model. Set it in transcribe_batch_settings.json "
+                "when llm_provider is 'lmstudio'."
+            )
+        base_url = str(settings.get("lmstudio_base_url", "")).strip().rstrip("/")
+        if not base_url:
+            raise ValueError("Missing lmstudio_base_url in pipeline_settings.json.")
+        settings["lmstudio_model"] = lmstudio_model
+        settings["lmstudio_base_url"] = base_url
 
     max_output_tokens_raw = settings.get("max_output_tokens")
     if max_output_tokens_raw in ("", None):
@@ -306,6 +329,332 @@ def validate_settings(settings: dict[str, Any]) -> dict[str, Any]:
         settings["max_output_tokens"] = max_output_tokens
 
     return settings
+
+
+def response_text(payload: dict[str, Any]) -> str:
+    candidates = payload.get("response", {}).get("candidates", [])
+    if not isinstance(candidates, list) or not candidates:
+        return ""
+    first = candidates[0]
+    if not isinstance(first, dict):
+        return ""
+    parts = (first.get("content") or {}).get("parts", [])
+    if not isinstance(parts, list):
+        return ""
+    for part in parts:
+        if isinstance(part, dict) and isinstance(part.get("text"), str):
+            return part["text"]
+    return ""
+
+
+def completed_prediction_keys(path: Path) -> set[str]:
+    if not path.exists():
+        return set()
+    keys: set[str] = set()
+    for row in load_jsonl_rows(path):
+        key = str(row.get("source_image_key", "")).strip()
+        if key and response_text(row).strip():
+            keys.add(key)
+    return keys
+
+
+def gemini_shaped_response(text: str) -> dict[str, Any]:
+    return {
+        "candidates": [
+            {
+                "content": {
+                    "role": "model",
+                    "parts": [{"text": text}],
+                }
+            }
+        ]
+    }
+
+
+def run_lmstudio_transcription(
+    args: argparse.Namespace,
+    settings: dict[str, Any],
+    started_at_now: str,
+) -> None:
+    """Transcribe each uploaded image through LM Studio and write predictions.jsonl."""
+    target_run_id = str(settings["target_run_id"]).strip()
+    source_run_id = str(settings["source_run_id"]).strip()
+    model_name = str(settings["lmstudio_model"]).strip()
+    base_url = str(settings["lmstudio_base_url"]).strip()
+    temperature = float(settings["temperature"])
+    max_output_tokens = settings.get("max_output_tokens")
+    system_message = str(settings["system_message"]).strip()
+    user_prompt = str(settings["user_prompt"]).strip()
+    source_records_file = resolve_path_from_root(
+        PROJECT_ROOT,
+        str(
+            settings.get(
+                "source_records_file",
+                f"app/output/pipeline_runs/{source_run_id}/upload_images.records.jsonl",
+            )
+        ).strip(),
+    )
+
+    run_output_dir = resolve_path_from_root(
+        PROJECT_ROOT, f"app/output/pipeline_runs/{target_run_id}"
+    )
+    output_file = run_output_dir / "transcript_batch.json"
+    records_file = output_file.with_name("transcript_batch.records.jsonl")
+    responses_dir = run_output_dir / "transcript_batch_responses"
+    predictions_file = responses_dir / "predictions.jsonl"
+    responses_folder = str(responses_dir.relative_to(PROJECT_ROOT))
+    archive_pipeline_settings(run_output_dir)
+
+    log("Provider: lmstudio")
+    log(f"Settings file: {SETTINGS_PATH}")
+    log(f"Target run id: {target_run_id}")
+    log(f"Source run id: {source_run_id}")
+    log(f"Source records file: {source_records_file}")
+    log(f"LM Studio URL: {base_url}")
+    log(f"Model: {model_name}")
+    log(f"Predictions file: {predictions_file}")
+    log(f"Limit: {args.limit}")
+    log("Each image is sent as a data URL. The LM Studio model must accept images.")
+
+    if not source_records_file.exists():
+        raise FileNotFoundError(f"Step-1 records file not found: {source_records_file}")
+
+    existing_output: dict[str, Any] | None = None
+    if output_file.exists():
+        existing_output = load_json(output_file)
+        existing_status = existing_output.get("run_status")
+        if existing_status == RUN_STATUS_FINISHED:
+            log(
+                f"Run output already exists with status '{RUN_STATUS_FINISHED}'. "
+                f"Not starting run: {output_file}"
+            )
+            return
+        existing_provider = str(
+            (existing_output.get("settings") or {}).get("llm_provider", "")
+        ).strip().lower()
+        existing_job = ((existing_output.get("data") or {}).get("batch_job") or {})
+        existing_job_name = existing_job.get("name") if isinstance(existing_job, dict) else None
+        if existing_provider == LLM_PROVIDER_GEMINI or (
+            not existing_provider and existing_job_name
+        ):
+            raise ValueError(
+                "This run folder already has a Gemini transcription batch. "
+                "Pick a new target_run_id before switching llm_provider to 'lmstudio'."
+            )
+        log(
+            f"Found existing run output with status '{existing_status or 'unknown'}'; "
+            "resuming images that do not yet have a transcript."
+        )
+
+    source_rows = load_records_from_jsonl(source_records_file)
+    source_latest_by_image = latest_step1_records_by_image(source_rows)
+    source_images = sorted(
+        source_latest_by_image.values(),
+        key=lambda item: (
+            str(item.get("specimen_folder", "")),
+            str(item.get("image_filename", "") or item.get("selected_image", "")),
+        ),
+    )
+    pending_images = source_images
+    if args.limit is not None:
+        pending_images = source_images[: args.limit]
+    limit_caused_incomplete = args.limit is not None and len(source_images) > len(pending_images)
+
+    done_keys = completed_prediction_keys(predictions_file)
+    records_by_key: dict[str, dict[str, Any]] = {}
+    if records_file.exists():
+        for item in load_records_from_jsonl(records_file):
+            key = str(item.get("source_image_key", "")).strip()
+            if key:
+                records_by_key[key] = item
+    for key in sorted(done_keys):
+        current = records_by_key.get(key)
+        if current and current.get("status") == "completed":
+            continue
+        completed_record = {
+            "source_image_key": key,
+            "status": "completed",
+            "error": None,
+        }
+        records_by_key[key] = completed_record
+        append_jsonl(records_file, completed_record)
+
+    def build_counts() -> dict[str, int]:
+        return {
+            "source_rows_total": len(source_rows),
+            "source_images_latest": len(source_images),
+            "completed": sum(
+                1 for rec in records_by_key.values() if rec.get("status") == "completed"
+            ),
+            "skipped": sum(
+                1 for rec in records_by_key.values() if rec.get("status") == "skipped"
+            ),
+            "failed": sum(
+                1 for rec in records_by_key.values() if rec.get("status") == "failed"
+            ),
+        }
+
+    run_output: dict[str, Any] = {
+        "format_version": "0.1",
+        "type": "pipeline_output",
+        "run_status": RUN_STATUS_RUNNING,
+        "started_at": (existing_output or {}).get("started_at", started_at_now),
+        "finished_at": None,
+        "last_updated_at": now_iso(),
+        "error": None,
+        "settings": {
+            "target_run_id": target_run_id,
+            "source_run_id": source_run_id,
+            "source_records_file": str(source_records_file),
+            "llm_provider": LLM_PROVIDER_LMSTUDIO,
+            "lmstudio_base_url": base_url,
+            "model": model_name,
+            "temperature": temperature,
+            "max_output_tokens": max_output_tokens,
+        },
+        "data": {
+            "counts": build_counts(),
+            "records_logged": len(records_by_key),
+            "batch_job": None,
+            "responses_folder": responses_folder,
+        },
+    }
+
+    def persist_run(status: str, *, error: str | None = None, finished: bool = False) -> None:
+        run_output["run_status"] = status
+        run_output["error"] = error
+        run_output["last_updated_at"] = now_iso()
+        run_output["finished_at"] = now_iso() if finished else None
+        run_output["data"]["counts"] = build_counts()
+        run_output["data"]["records_logged"] = len(records_by_key)
+        save_json(output_file, run_output)
+
+    persist_run(RUN_STATUS_RUNNING)
+    install_termination_handlers()
+
+    try:
+        considered = 0
+        for row_index, specimen in enumerate(pending_images, start=1):
+            source_key = source_image_key(specimen, row_index)
+            if source_key in done_keys:
+                log(f"Skipping already transcribed image: {source_key}")
+                continue
+
+            image_filename = str(
+                specimen.get("image_filename") or specimen.get("selected_image") or ""
+            ).strip()
+            image_index_raw = specimen.get("image_index")
+            try:
+                image_index = int(image_index_raw) if image_index_raw is not None else None
+            except (TypeError, ValueError):
+                image_index = None
+            folder_key = str(specimen.get("specimen_folder", "")).strip()
+            status = str(specimen.get("status", "")).strip()
+            gcs_uri = str(specimen.get("gcs_uri", "")).strip()
+            document_long_id = str(specimen.get("document_id_long", "")).strip()
+            qname = str(specimen.get("qname", "")).strip()
+            record = {
+                "source_image_key": source_key,
+                "status": "skipped",
+                "error": None,
+            }
+
+            if status != "uploaded":
+                record["error"] = (
+                    f"Source record status is '{status or 'missing'}', expected 'uploaded'."
+                )
+                records_by_key[source_key] = record
+                append_jsonl(records_file, record)
+                considered += 1
+                persist_run(RUN_STATUS_RUNNING)
+                continue
+
+            image_path = Path(folder_key) / image_filename if folder_key and image_filename else None
+            if image_path is None or not image_path.is_file():
+                record["status"] = "failed"
+                record["error"] = f"Local image not found: {image_path}"
+                records_by_key[source_key] = record
+                append_jsonl(records_file, record)
+                considered += 1
+                log(record["error"])
+                persist_run(RUN_STATUS_RUNNING)
+                continue
+
+            log(f"Transcribing {row_index}/{len(pending_images)}: {qname or image_filename}")
+            try:
+                text = lmstudio_chat(
+                    base_url=base_url,
+                    model=model_name,
+                    system_prompt=system_message,
+                    user_input=image_input(user_prompt, image_data_url(image_path)),
+                    temperature=temperature,
+                    max_output_tokens=max_output_tokens,
+                )
+            except Exception as exc:
+                record["status"] = "failed"
+                record["error"] = f"{type(exc).__name__}: {exc}"
+                records_by_key[source_key] = record
+                append_jsonl(records_file, record)
+                considered += 1
+                log(f"LM Studio transcription failed for {source_key}: {record['error']}")
+                persist_run(RUN_STATUS_RUNNING)
+                continue
+
+            prediction = build_batch_request_row(
+                gcs_uri=gcs_uri,
+                document_long_id=document_long_id,
+                qname=qname,
+                specimen_folder=folder_key,
+                image_filename=image_filename,
+                image_index=image_index,
+                model_name=model_name,
+                system_message=system_message,
+                user_prompt=user_prompt,
+                temperature=temperature,
+                max_output_tokens=max_output_tokens,
+            )
+            prediction["source_image_key"] = source_key
+            prediction["response"] = gemini_shaped_response(text)
+            append_jsonl(predictions_file, prediction)
+            done_keys.add(source_key)
+
+            record["status"] = "completed"
+            records_by_key[source_key] = record
+            append_jsonl(records_file, record)
+            considered += 1
+            persist_run(RUN_STATUS_RUNNING)
+
+        counts = build_counts()
+        if counts["completed"] == 0 and counts["failed"] == 0:
+            raise ValueError("No eligible uploaded records found to transcribe.")
+
+        if counts["failed"] and counts["completed"]:
+            final_status = RUN_STATUS_PARTIAL
+        elif counts["failed"]:
+            final_status = RUN_STATUS_FAILED
+        elif limit_caused_incomplete:
+            final_status = RUN_STATUS_PARTIAL
+        else:
+            final_status = RUN_STATUS_FINISHED
+
+        error = None
+        if counts["failed"]:
+            error = f"{counts['failed']} image(s) failed LM Studio transcription."
+        persist_run(final_status, error=error, finished=True)
+        log(f"Wrote run output: {output_file}")
+        log(f"Run status: {final_status}")
+        if final_status == RUN_STATUS_FAILED:
+            raise RuntimeError(error or "LM Studio transcription failed.")
+
+    except RunTerminatedError as exc:
+        log(str(exc))
+        persist_run(RUN_STATUS_TERMINATED, error=str(exc), finished=True)
+        raise SystemExit(1) from exc
+    except Exception as exc:
+        error_message = f"{type(exc).__name__}: {exc}"
+        log(f"Run failed: {error_message}")
+        persist_run(RUN_STATUS_FAILED, error=error_message, finished=True)
+        raise
 
 
 def parse_args() -> argparse.Namespace:
@@ -331,6 +680,10 @@ def main() -> None:
 
     merged_settings, _ = load_step_settings("transcript_batch", SETTINGS_PATH)
     settings = validate_settings(merged_settings)
+    if settings["llm_provider"] == LLM_PROVIDER_LMSTUDIO:
+        run_lmstudio_transcription(args, settings, started_at_now)
+        return
+
     target_run_id = str(settings["target_run_id"]).strip()
     source_run_id = str(settings["source_run_id"]).strip()
     gcs_bucket = str(settings["gcs_bucket"]).strip()
@@ -416,11 +769,18 @@ def main() -> None:
             f"Found existing run output with status '{existing_status or 'unknown'}'; "
             "attempting to resume."
         )
+        batch_job_payload = (existing_output.get("data") or {}).get("batch_job")
         existing_job_name = (
-            existing_output.get("data", {}).get("batch_job", {}).get("name")
-            if isinstance(existing_output, dict)
-            else None
+            batch_job_payload.get("name") if isinstance(batch_job_payload, dict) else None
         )
+        existing_provider = str(
+            (existing_output.get("settings") or {}).get("llm_provider", "")
+        ).strip().lower()
+        if existing_provider == LLM_PROVIDER_LMSTUDIO:
+            raise ValueError(
+                "This run folder already has an LM Studio transcription. "
+                "Pick a new target_run_id before switching llm_provider to 'gemini'."
+            )
         if existing_job_name:
             log(f"Batch job already submitted in existing run: {existing_job_name}")
             return
@@ -479,6 +839,7 @@ def main() -> None:
             "google_cloud_project": project_id,
             "vertex_location": vertex_location,
             "gcs_location": gcs_location,
+            "llm_provider": LLM_PROVIDER_GEMINI,
             "model": model_name,
             "temperature": temperature,
             "max_output_tokens": max_output_tokens,

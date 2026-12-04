@@ -17,6 +17,9 @@ services:
       - GOOGLE_CLOUD_PROJECT=${GOOGLE_CLOUD_PROJECT}
       - GOOGLE_CLOUD_LOCATION=${GOOGLE_CLOUD_LOCATION}
       - FINBIF_ACCESS_TOKEN=${FINBIF_ACCESS_TOKEN}
+    # LM Studio runs on the host. host-gateway lets the container reach it.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     command: tail -f /dev/null
     stdin_open: true
     tty: true
